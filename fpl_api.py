@@ -5,6 +5,7 @@ Henter og strukturerer all FPL-data: Manager, tropp, miniligaer, terminlister, f
 import os
 import json
 import time
+from datetime import datetime
 import requests
 from pathlib import Path
 from collections import Counter
@@ -1301,4 +1302,237 @@ def get_replacement_recommendations(
     candidates["category"] = candidates.apply(assign_category, axis=1)
     candidates = candidates.sort_values(by=["ep_next", "xp_3gw"], ascending=[False, False])
     return candidates
+
+
+# ---------------------------------------------------------
+# Chip Status, Expiration & Multi-GW Chip Projections
+# ---------------------------------------------------------
+CHIP_DISPLAY_META = {
+    "wildcard": {"label": "Wildcard", "short": "WC", "icon": "🃏", "desc": "Ubegrenset antall gratis bytter i én runde (varig tropp)."},
+    "freehit": {"label": "Free Hit", "short": "FH", "icon": "⚡", "desc": "Bygg et helt nytt drømmelag for én runde — laget tilbakestilles etterpå."},
+    "bboost": {"label": "Bench Boost", "short": "BB", "icon": "🪑", "desc": "Alle 4 benkespillere teller med i poengsummen for runden."},
+    "3xc": {"label": "Triple Captain", "short": "TC", "icon": "👑", "desc": "Kapteinen din får 3× poeng i stedet for 2× poeng."}
+}
+
+def get_manager_chip_status(manager_id: int = 117526, static: dict = None, history: dict = None) -> dict:
+    """
+    Henter komplett chip-status for manageren basert på offisielle vinduer i FPL API
+    (f.eks. 1. halvdel GW 1–19 som utløper rundt 1. januar, og 2. halvdel GW 20–38).
+    """
+    if static is None:
+        static = get_bootstrap_static()
+    if history is None:
+        history = get_manager_history(manager_id)
+
+    current_gw, next_gw = get_current_and_next_gw(static)
+    events_map = {e["id"]: e for e in static.get("events", [])}
+    api_chips_defs = static.get("chips", [])
+    used_chips_raw = history.get("chips", [])
+
+    def _fmt_deadline(gw_id: int) -> str:
+        ev = events_map.get(gw_id)
+        if not ev or not ev.get("deadline_time"):
+            return f"GW {gw_id}"
+        try:
+            iso = ev["deadline_time"].replace("Z", "+00:00")
+            dt = datetime.fromisoformat(iso)
+            # Norsk tid ~ UTC+1 (vinter) / UTC+2 (sommer)
+            return dt.strftime("%d.%m.%Y")
+        except Exception:
+            return f"GW {gw_id}"
+
+    chip_order = ["wildcard", "freehit", "bboost", "3xc"]
+    chips_status = {}
+
+    for cname in chip_order:
+        meta = CHIP_DISPLAY_META[cname]
+        windows = [c for c in api_chips_defs if c.get("name", "").lower() == cname]
+        windows.sort(key=lambda x: x.get("start_event", 1))
+
+        # Finn aktivt vindu for next_gw
+        active_win = None
+        next_win = None
+        for w in windows:
+            if w.get("start_event", 1) <= next_gw <= w.get("stop_event", 38):
+                active_win = w
+            elif w.get("start_event", 1) > next_gw and next_win is None:
+                next_win = w
+
+        if active_win is None:
+            # Fallback hvis sesongdata mangler vinduer
+            if cname == "wildcard":
+                active_win = {"start_event": 1 if next_gw <= 19 else 20, "stop_event": 19 if next_gw <= 19 else 38}
+            else:
+                active_win = {"start_event": 1, "stop_event": 38}
+
+        w_start = int(active_win.get("start_event", 1))
+        w_stop = int(active_win.get("stop_event", 38))
+
+        # Sjekk om chip er brukt i dette aktive vinduet
+        used_in_window = None
+        for uc in used_chips_raw:
+            u_name = uc.get("name", "").lower()
+            u_ev = int(uc.get("event", 0))
+            if u_name == cname and w_start <= u_ev <= w_stop:
+                used_in_window = u_ev
+                break
+
+        available = used_in_window is None
+        gws_remaining = max(0, w_stop - next_gw + 1)
+        expiring_soon = available and (gws_remaining <= 5) and (w_stop < 38)
+
+        chips_status[cname] = {
+            "name": cname,
+            "label": meta["label"],
+            "short": meta["short"],
+            "icon": meta["icon"],
+            "desc": meta["desc"],
+            "available": available,
+            "used_event": used_in_window,
+            "start_event": w_start,
+            "stop_event": w_stop,
+            "stop_deadline_str": _fmt_deadline(w_stop),
+            "gws_remaining": gws_remaining,
+            "expiring_soon": expiring_soon,
+            "renews_at_gw": int(next_win["start_event"]) if next_win else None,
+        }
+
+    # Sjekk totalt antall utløpende chips i samme vindu (f.eks. før GW 19 / 1. januar)
+    expiring_list = [c for c in chips_status.values() if c["expiring_soon"]]
+    min_gws_left = min((c["gws_remaining"] for c in expiring_list), default=99)
+    urgent_collision = len(expiring_list) > 0 and (len(expiring_list) >= min_gws_left - 1)
+
+    return {
+        "current_gw": current_gw,
+        "next_gw": next_gw,
+        "chips": chips_status,
+        "available_keys": [k for k, v in chips_status.items() if v["available"]],
+        "expiring_chips": expiring_list,
+        "min_expiring_gws_left": min_gws_left if expiring_list else None,
+        "urgent_collision": urgent_collision,
+        "raw_history": used_chips_raw,
+    }
+
+
+def get_chip_horizon_projections(horizon: int = 6) -> dict:
+    """
+    Beregner runde-for-runde xP, kamper, FDR og DGW/BGW for alle spillere
+    over de neste `horizon` rundene, til bruk i Chip-strategirådgiveren.
+    """
+    static = get_bootstrap_static()
+    fixtures = get_fixtures_data()
+    current_gw, next_gw = get_current_and_next_gw(static)
+    target_gws = list(range(next_gw, min(39, next_gw + horizon)))
+
+    teams_map = {t["id"]: t["short_name"] for t in static["teams"]}
+    events_map = {e["id"]: e for e in static.get("events", [])}
+
+    team_fixtures = {t_id: {gw: [] for gw in target_gws} for t_id in teams_map.keys()}
+    for f in fixtures:
+        gw = f.get("event")
+        if gw in target_gws:
+            h_id = f["team_h"]
+            a_id = f["team_a"]
+            team_fixtures[h_id][gw].append({"is_home": True, "diff": f["team_h_difficulty"], "opp": teams_map[a_id], "venue": "H"})
+            team_fixtures[a_id][gw].append({"is_home": False, "diff": f["team_a_difficulty"], "opp": teams_map[h_id], "venue": "A"})
+
+    gw_meta = {}
+    for gw in target_gws:
+        ev = events_map.get(gw, {})
+        dl_str = ""
+        if ev.get("deadline_time"):
+            try:
+                dt = datetime.fromisoformat(ev["deadline_time"].replace("Z", "+00:00"))
+                dl_str = dt.strftime("%d.%m")
+            except Exception:
+                dl_str = ""
+        dgw_teams = [teams_map[t_id] for t_id, gmap in team_fixtures.items() if len(gmap.get(gw, [])) >= 2]
+        bgw_teams = [teams_map[t_id] for t_id, gmap in team_fixtures.items() if len(gmap.get(gw, [])) == 0]
+        gw_meta[gw] = {
+            "gw": gw,
+            "deadline_short": dl_str,
+            "dgw_teams": sorted(dgw_teams),
+            "bgw_teams": sorted(bgw_teams),
+        }
+
+    player_gw_xp = {}
+    player_gw_fix = {}
+    player_gw_fdr = {}
+    player_gw_blank = {}
+    player_gw_double = {}
+
+    for e in static["elements"]:
+        elem_id = e["id"]
+        team_id = e["team"]
+        form = float(e.get("form") or 0.0)
+        ppg = float(e.get("points_per_game") or 0.0)
+        ep_next = float(e.get("ep_next") or 0.0)
+        mins = int(e.get("minutes") or 0)
+        status = e.get("status", "a")
+        chance = e.get("chance_of_playing_next_round")
+
+        base_xp = max(0.5, (ep_next * 0.5) + (form * 0.3) + (ppg * 0.2)) if (ep_next > 0 or form > 0) else max(0.5, ppg)
+
+        if status != "a" and chance is not None and int(chance) == 0:
+            default_mins = 0
+        elif chance is not None and int(chance) <= 25:
+            default_mins = 20
+        elif chance is not None and int(chance) <= 50:
+            default_mins = 40
+        elif chance is not None and int(chance) <= 75:
+            default_mins = 60
+        else:
+            default_mins = 85 if mins > 150 else (45 if mins > 45 else 15)
+
+        xp_map = {}
+        fix_map = {}
+        fdr_map = {}
+        blank_map = {}
+        double_map = {}
+
+        for gw in target_gws:
+            matches = team_fixtures[team_id].get(gw, [])
+            if len(matches) == 0:
+                xp_map[gw] = 0.0
+                fix_map[gw] = "BGW"
+                fdr_map[gw] = 5.0
+                blank_map[gw] = True
+                double_map[gw] = False
+            else:
+                gw_pts = 0.0
+                for m in matches:
+                    diff = m["diff"]
+                    diff_factor = 1.0 - (diff - 3) * 0.15
+                    venue_factor = 1.08 if m["is_home"] else 0.92
+                    # For fremtidige runder antar vi litt høyere friskmelding for mindre tvilsomme spillere
+                    eff_mins = default_mins if gw == next_gw else (default_mins if default_mins in (0, 85) else min(85, default_mins + 20))
+                    match_xp = base_xp * diff_factor * venue_factor * (eff_mins / 90.0)
+                    gw_pts += max(0.0, match_xp)
+                xp_map[gw] = round(gw_pts, 2)
+                if len(matches) == 1:
+                    m = matches[0]
+                    fix_map[gw] = f"{m['opp']}({m['venue']})"
+                    fdr_map[gw] = float(m["diff"])
+                else:
+                    fix_map[gw] = " + ".join(f"{m['opp']}({m['venue']})" for m in matches)
+                    fdr_map[gw] = round(sum(m["diff"] for m in matches) / len(matches), 1)
+                blank_map[gw] = False
+                double_map[gw] = len(matches) >= 2
+
+        player_gw_xp[elem_id] = xp_map
+        player_gw_fix[elem_id] = fix_map
+        player_gw_fdr[elem_id] = fdr_map
+        player_gw_blank[elem_id] = blank_map
+        player_gw_double[elem_id] = double_map
+
+    return {
+        "gws": target_gws,
+        "gw_meta": gw_meta,
+        "player_gw_xp": player_gw_xp,
+        "player_gw_fix": player_gw_fix,
+        "player_gw_fdr": player_gw_fdr,
+        "player_gw_blank": player_gw_blank,
+        "player_gw_double": player_gw_double,
+    }
+
 

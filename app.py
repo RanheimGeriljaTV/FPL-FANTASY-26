@@ -929,8 +929,9 @@ manager_id = st.sidebar.number_input(
 if int(manager_id) != st.session_state.current_manager_id:
     st.session_state.current_manager_id = int(manager_id)
     st.query_params["id"] = str(manager_id)
-    if "manual_transfers" in st.session_state:
-        del st.session_state["manual_transfers"]
+    for k_clr in ["manual_transfers", "simulated_chip_squad", "simulated_chip_mode", "simulated_chip_bank"]:
+        if k_clr in st.session_state:
+            del st.session_state[k_clr]
     st.rerun()
 elif str(st.query_params.get("id")) != str(manager_id):
     st.query_params["id"] = str(manager_id)
@@ -980,6 +981,58 @@ if "modal_player_id" not in st.session_state:
 static_data = fpl_api.get_bootstrap_static()
 base_squad = fpl_api.get_detailed_squad(manager_id)
 all_players_df = fpl_api.get_all_players_database(horizon=5)
+chip_status = fpl_api.get_manager_chip_status(manager_id, static=static_data)
+
+# ---------------------------------------------------------
+# Sidebar: Chip-arsenal & Aktiv Chip for Neste Runde
+# ---------------------------------------------------------
+st.sidebar.markdown("---")
+st.sidebar.markdown("#### 💣 Chip-arsenal & Aktiv Chip")
+
+chips_meta_map = chip_status["chips"]
+next_gw_sb = chip_status["next_gw"]
+
+# Status-oppsummering i sidebaren
+sb_chip_badges = []
+for ck_sb in ["wildcard", "freehit", "bboost", "3xc"]:
+    cinfo = chips_meta_map[ck_sb]
+    if cinfo["available"]:
+        exp_txt = f" (utløper GW {cinfo['stop_event']})" if cinfo["expiring_soon"] else ""
+        sb_chip_badges.append(f"<div style='font-size:11px; color:#4ade80; margin-bottom:2px;'>{cinfo['icon']} <b>{cinfo['label']}</b>: Klar{exp_txt}</div>")
+    else:
+        ren_txt = f" • ny GW {cinfo['renews_at_gw']}" if cinfo.get("renews_at_gw") else ""
+        sb_chip_badges.append(f"<div style='font-size:11px; color:#94a3b8; margin-bottom:2px;'>{cinfo['icon']} <s>{cinfo['label']}</s>: Brukt GW {cinfo['used_event']}{ren_txt}</div>")
+
+st.sidebar.html(f"""<div style="background:#151926; border:1px solid #2d3748; border-radius:10px; padding:8px 10px; margin-bottom:10px;">{"".join(sb_chip_badges)}</div>""")
+
+with st.sidebar.expander("⚙️ Overstyr tilgjengelige chips", expanded=False):
+    st.caption("Hentes automatisk fra FPL API. Juster her hvis du vil simulere andre scenarier:")
+    user_chip_avail = {
+        "wildcard": st.checkbox("🃏 Wildcard tilgjengelig", value=chips_meta_map["wildcard"]["available"], key=f"chk_avail_wc_{manager_id}"),
+        "freehit": st.checkbox("⚡ Free Hit tilgjengelig", value=chips_meta_map["freehit"]["available"], key=f"chk_avail_fh_{manager_id}"),
+        "bboost": st.checkbox("🪑 Bench Boost tilgjengelig", value=chips_meta_map["bboost"]["available"], key=f"chk_avail_bb_{manager_id}"),
+        "3xc": st.checkbox("👑 Triple Captain tilgjengelig", value=chips_meta_map["3xc"]["available"], key=f"chk_avail_tc_{manager_id}"),
+    }
+
+chip_select_labels = {
+    None: "Ingen aktiv chip",
+    "wildcard": f"🃏 Wildcard{' (Brukt)' if not user_chip_avail['wildcard'] else ''}",
+    "freehit": f"⚡ Free Hit{' (Brukt)' if not user_chip_avail['freehit'] else ''}",
+    "bboost": f"🪑 Bench Boost{' (Brukt)' if not user_chip_avail['bboost'] else ''}",
+    "3xc": f"👑 Triple Captain{' (Brukt)' if not user_chip_avail['3xc'] else ''}",
+}
+default_chip_sel = st.session_state.get("simulated_chip_mode")
+chip_opts_keys = list(chip_select_labels.keys())
+default_chip_idx = chip_opts_keys.index(default_chip_sel) if default_chip_sel in chip_opts_keys else 0
+
+active_chip_code = st.sidebar.selectbox(
+    f"Simuler aktiv chip (GW {next_gw_sb}):",
+    options=chip_opts_keys,
+    index=default_chip_idx,
+    format_func=lambda k: chip_select_labels[k],
+    key=f"sb_active_chip_{manager_id}",
+    help="Aktiver Bench Boost eller Triple Captain i oppstillingen, eller test Wildcard / Free Hit i Chips-fanen."
+)
 
 if "manual_transfers" not in st.session_state:
     next_gw_val = mgr_summary.get("next_gw", mgr_summary.get("current_gw", 1) + 1)
@@ -990,50 +1043,54 @@ if "manual_transfers" not in st.session_state:
         manager_id=manager_id
     )
 
-# Bygg aktiv tropp basert på eventuelle manuelle bytter
-active_squad = [dict(p) for p in base_squad]
-current_bank = mgr_summary["bank"]
+# Bygg aktiv tropp (enten fra simulert Wildcard/Free Hit-tropp, eller ekte tropp + manuelle bytter)
+if st.session_state.get("simulated_chip_squad"):
+    active_squad = [dict(p) for p in st.session_state["simulated_chip_squad"]]
+    current_bank = round(float(st.session_state.get("simulated_chip_bank", mgr_summary["bank"])), 1)
+else:
+    active_squad = [dict(p) for p in base_squad]
+    current_bank = mgr_summary["bank"]
 
-for tr in st.session_state.manual_transfers:
-    out_id = tr["out"].get("element_id") or tr["out"].get("id")
-    in_p = tr["in"]
-    current_bank += (tr["out"]["cost"] - in_p["cost"])
-    for idx, p in enumerate(active_squad):
-        pid = p.get("element_id") or p.get("id")
-        if pid == out_id:
-            active_squad[idx] = {
-                "element_id": in_p["id"],
-                "id": in_p["id"],
-                "name": in_p["name"],
-                "full_name": in_p.get("full_name", in_p["name"]),
-                "position": in_p["position"],
-                "position_id": p.get("position_id", 1),
-                "team_id": in_p.get("team_id", 1),
-                "team_name": in_p.get("team", ""),
-                "team_short": in_p.get("team", ""),
-                "cost": in_p["cost"],
-                "form": in_p.get("form", 0.0),
-                "ep_next": in_p.get("ep_next", 0.0),
-                "xp_3gw": in_p.get("xp_3gw", 0.0),
-                "chance_of_playing": in_p.get("chance_of_playing", 100),
-                "status": in_p.get("status", "a"),
-                "news": "",
-                "is_starter": p.get("is_starter", True),
-                "multiplier": p.get("multiplier", 1),
-                "is_captain": p.get("is_captain", False),
-                "is_vice_captain": p.get("is_vice_captain", False),
-                "pitch_order": p.get("pitch_order", 1),
-                "fixture": in_p.get("next_fixture", ""),
-                "is_blank": in_p.get("is_blank_next", False),
-                "is_double": in_p.get("is_double_next", False),
-                "photo_url": in_p.get("photo_url", ""),
-                "legacy_photo_url": in_p.get("legacy_photo_url", ""),
-                "badge_url": in_p.get("badge_url", ""),
-                "club_gradient": in_p.get("club_gradient", ""),
-                "is_manual_transfer": True
-            }
-            break
-current_bank = round(current_bank, 1)
+    for tr in st.session_state.manual_transfers:
+        out_id = tr["out"].get("element_id") or tr["out"].get("id")
+        in_p = tr["in"]
+        current_bank += (tr["out"]["cost"] - in_p["cost"])
+        for idx, p in enumerate(active_squad):
+            pid = p.get("element_id") or p.get("id")
+            if pid == out_id:
+                active_squad[idx] = {
+                    "element_id": in_p["id"],
+                    "id": in_p["id"],
+                    "name": in_p["name"],
+                    "full_name": in_p.get("full_name", in_p["name"]),
+                    "position": in_p["position"],
+                    "position_id": p.get("position_id", 1),
+                    "team_id": in_p.get("team_id", 1),
+                    "team_name": in_p.get("team", ""),
+                    "team_short": in_p.get("team", ""),
+                    "cost": in_p["cost"],
+                    "form": in_p.get("form", 0.0),
+                    "ep_next": in_p.get("ep_next", 0.0),
+                    "xp_3gw": in_p.get("xp_3gw", 0.0),
+                    "chance_of_playing": in_p.get("chance_of_playing", 100),
+                    "status": in_p.get("status", "a"),
+                    "news": "",
+                    "is_starter": p.get("is_starter", True),
+                    "multiplier": p.get("multiplier", 1),
+                    "is_captain": p.get("is_captain", False),
+                    "is_vice_captain": p.get("is_vice_captain", False),
+                    "pitch_order": p.get("pitch_order", 1),
+                    "fixture": in_p.get("next_fixture", ""),
+                    "is_blank": in_p.get("is_blank_next", False),
+                    "is_double": in_p.get("is_double_next", False),
+                    "photo_url": in_p.get("photo_url", ""),
+                    "legacy_photo_url": in_p.get("legacy_photo_url", ""),
+                    "badge_url": in_p.get("badge_url", ""),
+                    "club_gradient": in_p.get("club_gradient", ""),
+                    "is_manual_transfer": True
+                }
+                break
+    current_bank = round(current_bank, 1)
 
 # Main Header
 header_html = f"""
@@ -1066,16 +1123,38 @@ with col4:
     bank_sub = f"Opprinnelig: £{mgr_summary['bank']:.1f}m" if st.session_state.manual_transfers else "ITB (Tilgjengelig kapital)"
     st.html(f"""<div class="metric-card"><div class="metric-label">Penger i Banken</div><div class="metric-value" style="color: #00ff87 !important;">£{current_bank:.1f}m</div><div class="metric-sub">{bank_sub}</div></div>""")
 
+# Urgent Chip Expiration Alert Banner
+exp_avail_user = [
+    chips_meta_map[k] for k in ["wildcard", "freehit", "bboost", "3xc"]
+    if user_chip_avail.get(k) and chips_meta_map[k]["expiring_soon"]
+]
+if exp_avail_user:
+    exp_names_banner = ", ".join(f"{c['icon']} **{c['label']}**" for c in exp_avail_user)
+    min_gws_banner = min(c["gws_remaining"] for c in exp_avail_user)
+    stop_gw_banner = exp_avail_user[0]["stop_event"]
+    stop_dl_banner = exp_avail_user[0]["stop_deadline_str"]
+    if len(exp_avail_user) >= min_gws_banner - 1:
+        st.warning(
+            f"🚨 **CHIP-VARSEL FØR UTLØP (GW {stop_gw_banner} / {stop_dl_banner}):** "
+            f"Du har **{len(exp_avail_user)} ubrukte chips** ({exp_names_banner}) og kun **{min_gws_banner} runder igjen** "
+            f"før de slettes (maks 1 chip per runde)! Åpne fanen **💣 Chips & Wildcard** for optimal GW-plan og ferdig Wildcard/Free Hit-lag."
+        )
+    else:
+        st.info(
+            f"⏰ **Chip-påminnelse:** {exp_names_banner} utløper ved GW {stop_gw_banner} ({stop_dl_banner} — {min_gws_banner} runder igjen). "
+            f"Se anbefalt timing i fanen **💣 Chips & Wildcard**."
+        )
+
 # ---------------------------------------------------------
 # Card HTML Builder (FUT / Panini Style)
 # ---------------------------------------------------------
-def build_fut_card_html(p, mode="xp", tab_index="1"):
+def build_fut_card_html(p, mode="xp", tab_index="1", tc_active=False):
     cap_badge = ""
     p_id = p.get("element_id") or p.get("id") or ""
     p_name = p.get("name", "")
     p_team = p.get("team_short", p.get("team", ""))
     if p.get("is_captain"):
-        cap_badge = '<div class="card-badge-cap-gold">👑 C (2x)</div>'
+        cap_badge = '<div class="card-badge-cap-gold">👑 TC (3x)</div>' if tc_active else '<div class="card-badge-cap-gold">👑 C (2x)</div>'
     elif p.get("is_vice_captain"):
         cap_badge = '<div class="card-badge-cap-silver">🥈 VC</div>'
 
@@ -1648,12 +1727,13 @@ if st.session_state.get("modal_player_id"):
     render_player_dialog(pid_to_render, all_players_df, static_data, manager_id=manager_id)
 
 # ---------------------------------------------------------
-# SYSTEMSTRUKTUR: 6 KOMPLETTE FANER
+# SYSTEMSTRUKTUR: 7 KOMPLETTE FANER
 # ---------------------------------------------------------
-tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab0, tab1, tab2, tab_chips, tab3, tab4, tab5 = st.tabs([
     "⚡ Live Gameweek Tracker",
     "📋 Mitt Lag & Neste Runde",
     "🔄 Transfer Hub (Overganger)",
+    "💣 Chips & Wildcard",
     "📊 Komplett Spillerdatabase",
     "🏆 Mine Ligaer",
     "📈 Grafer & Avansert Statistikk"
@@ -1832,24 +1912,45 @@ with tab1:
                     transfer_tracker.clear_simulated_transfers(manager_id=manager_id)
                     st.rerun()
 
+    # Vis banner dersom en simulert Wildcard- eller Free Hit-tropp er lastet inn på banen
+    if st.session_state.get("simulated_chip_squad"):
+        sim_mode_lbl = "🃏 Wildcard" if st.session_state.get("simulated_chip_mode") == "wildcard" else "⚡ Free Hit"
+        col_scb1, col_scb2 = st.columns([3.5, 1])
+        with col_scb1:
+            st.success(f"**{sim_mode_lbl}-SIMULERING AKTIV:** Du ser nå din optimaliserte {sim_mode_lbl}-tropp på banen (Rest i bank: £{current_bank:.1f}m).")
+        with col_scb2:
+            if st.button("🗑️ Tilbake til ekte tropp", key="btn_reset_chip_squad_tab1", width="stretch"):
+                for k_clr in ["simulated_chip_squad", "simulated_chip_mode", "simulated_chip_bank"]:
+                    if k_clr in st.session_state:
+                        del st.session_state[k_clr]
+                st.rerun()
+
     # Formasjon og PuLP-løser for start 11
     with st.container(border=True):
-        col_lineup_ctrl, col_lineup_stat = st.columns([1, 2])
+        col_lineup_ctrl, col_lineup_stat = st.columns([1.2, 1.8])
         with col_lineup_ctrl:
             lineup_opt_choice = st.radio(
                 "Optimaliseringsmodus:",
                 ["⚡ PuLP Matematisk Optimal 11 & Kaptein", "📋 Nåværende FPL-oppstilling"],
                 index=0
             )
+        with col_lineup_stat:
+            if active_chip_code == "bboost":
+                st.success("🪑 **BENCH BOOST AKTIVERT:** Alle 4 benkespillere telles med i total forventet poengsum for neste runde!")
+            elif active_chip_code == "3xc":
+                st.success("👑 **TRIPLE CAPTAIN AKTIVERT:** Kapteinen din får **3× poeng** i beregningen!")
+            elif active_chip_code in ("wildcard", "freehit"):
+                st.info(f"💡 Du har valgt **{'Wildcard' if active_chip_code == 'wildcard' else 'Free Hit'}** i sidebaren — åpne fanen **💣 Chips & Wildcard** for å generere og laste inn fullt drømmelag!")
 
     if "PuLP" in lineup_opt_choice:
-        pulp_xi = pulp_solver.solve_optimal_starting_xi(active_squad)
+        pulp_xi = pulp_solver.solve_optimal_starting_xi(active_squad, chip_mode=active_chip_code)
         starters = pulp_xi["starters"]
         bench = pulp_xi["bench"]
         active_formation = pulp_xi["formation"]
         c_player = pulp_xi["captain"]
         vc_player = pulp_xi["vice_captain"]
         total_starting_xp = pulp_xi["total_xp"]
+        bench_xp_total = pulp_xi.get("bench_xp", round(sum(float(p.get("ep_next", 0)) for p in bench), 1))
     else:
         starters = [p for p in active_squad if p.get("is_starter", True)]
         bench = [p for p in active_squad if not p.get("is_starter", False)]
@@ -1859,7 +1960,10 @@ with tab1:
         active_formation = f"{len([p for p in starters if p['position'] == 'DEF'])}-{len([p for p in starters if p['position'] == 'MID'])}-{len([p for p in starters if p['position'] == 'FWD'])}"
         c_player = next((p for p in starters if p.get("is_captain")), starters[0] if starters else None)
         vc_player = next((p for p in starters if p.get("is_vice_captain")), starters[1] if len(starters) > 1 else None)
-        total_starting_xp = round(sum(float(p.get("ep_next", 0)) for p in starters) + float(c_player.get("ep_next", 0) if c_player else 0), 1)
+        bench_xp_total = round(sum(float(p.get("ep_next", 0)) for p in bench), 1)
+        cap_mult_extra = 2.0 if active_chip_code == "3xc" else 1.0
+        bb_extra = bench_xp_total if active_chip_code == "bboost" else 0.0
+        total_starting_xp = round(sum(float(p.get("ep_next", 0)) for p in starters) + float(c_player.get("ep_next", 0) if c_player else 0) * cap_mult_extra + bb_extra, 1)
 
     # Blank / Double Gameweek Banners
     next_gw_num = mgr_summary.get("next_gw", mgr_summary["current_gw"] + 1)
@@ -1874,11 +1978,13 @@ with tab1:
         st.success(f"🔥 **DOBBEL GAMEWEEK (DGW) ALERT:** {names_str} spiller **2 kamper** i GW {next_gw_num}! Stor oppside for kapteinsbind eller Triple Captain!")
 
     # Summary Info Card
+    cap_mult_txt = "3x poeng — Triple Captain" if active_chip_code == "3xc" else "2x poeng"
+    xp_scope_txt = f"Start 11 + Benk (Bench Boost: +{bench_xp_total:.1f} xP)" if active_chip_code == "bboost" else f"Start 11 (Benk: {bench_xp_total:.1f} xP)"
     st.info(f"""
     **Aktiv Formasjon:** {active_formation} | 
-    **Kaptein:** {c_player['name'] if c_player else '-'} (2x poeng) | 
+    **Kaptein:** {c_player['name'] if c_player else '-'} ({cap_mult_txt}) | 
     **Visekaptein:** {vc_player['name'] if vc_player else '-'} | 
-    **Forventet Poengsum Neste Runde (Start 11):** **{total_starting_xp:.1f} xP**
+    **Forventet Poengsum Neste Runde ({xp_scope_txt}):** **{total_starting_xp:.1f} xP**
     """)
 
     # View Mode Toggle
@@ -1899,24 +2005,27 @@ with tab1:
                 st.session_state["modal_player_id"] = p_obj_id
                 st.rerun()
 
+        tc_on = (active_chip_code == "3xc")
         pitch_content = (
             '<div class="pitch-container">'
             '<div class="pitch-half-line"></div>'
             '<div class="pitch-center-circle"></div>'
-            f'<div class="pitch-row">{"".join(build_fut_card_html(p, mode="xp", tab_index="1") for p in s_fwds)}</div>'
-            f'<div class="pitch-row">{"".join(build_fut_card_html(p, mode="xp", tab_index="1") for p in s_mids)}</div>'
-            f'<div class="pitch-row">{"".join(build_fut_card_html(p, mode="xp", tab_index="1") for p in s_defs)}</div>'
-            f'<div class="pitch-row" style="margin-bottom: 0;">{"".join(build_fut_card_html(p, mode="xp", tab_index="1") for p in s_gks)}</div>'
+            f'<div class="pitch-row">{"".join(build_fut_card_html(p, mode="xp", tab_index="1", tc_active=tc_on) for p in s_fwds)}</div>'
+            f'<div class="pitch-row">{"".join(build_fut_card_html(p, mode="xp", tab_index="1", tc_active=tc_on) for p in s_mids)}</div>'
+            f'<div class="pitch-row">{"".join(build_fut_card_html(p, mode="xp", tab_index="1", tc_active=tc_on) for p in s_defs)}</div>'
+            f'<div class="pitch-row" style="margin-bottom: 0;">{"".join(build_fut_card_html(p, mode="xp", tab_index="1", tc_active=tc_on) for p in s_gks)}</div>'
             '</div>'
         )
         st.html(pitch_content)
 
         # Bench View
         render_instant_pill_selector(bench, key_prefix="f1_bench", label="🔍 Klikk på en benkespiller for analyse:")
+        bench_style_extra = ' style="border: 2px solid #00ff87 !important; box-shadow: 0 0 20px rgba(0,255,135,0.25);"' if active_chip_code == "bboost" else ""
+        bench_title_txt = f"🪑🔥 Reservebenk — BENCH BOOST AKTIV (+{bench_xp_total:.1f} xP teller med!)" if active_chip_code == "bboost" else f"🪑 Reservebenk (Prioritert innbytterekkefølge • Samlet benk-xP: {bench_xp_total:.1f})"
         bench_content = (
-            '<div class="bench-container">'
-            '<div class="bench-title">🪑 Reservebenk (Matematisk prioritert rekkefølge for innbytte)</div>'
-            f'<div class="pitch-row">{"".join(build_fut_card_html(p, mode="xp", tab_index="1") for p in bench)}</div>'
+            f'<div class="bench-container"{bench_style_extra}>'
+            f'<div class="bench-title">{bench_title_txt}</div>'
+            f'<div class="pitch-row">{"".join(build_fut_card_html(p, mode="xp", tab_index="1", tc_active=False) for p in bench)}</div>'
             '</div>'
         )
         st.html(bench_content)
@@ -2199,27 +2308,30 @@ with tab2:
             tot_log = card_stats["total_logged"]
             fin_cnt = card_stats["finished_count"]
             tot_gain = card_stats["total_net_gain"]
+            tot_3gw_gain = card_stats.get("total_3gw_gain", tot_gain)
             avg_gain = card_stats["avg_gain"]
-            win_rate = card_stats["win_rate"]
-            wins = card_stats["wins"]
+            clear_win_rate = card_stats.get("clear_win_rate", 0.0)
+            clear_wins = card_stats.get("clear_wins", 0)
+            marginal_wins = card_stats.get("marginal_wins", 0)
             draws = card_stats["draws"]
             losses = card_stats["losses"]
             avg_exp = card_stats["avg_exp"]
 
-            # 4 Scorecard-kort
+            # 4 Scorecard-kort (ærlig vurdering: skiller ekte suksess >= +4 pts fra marginalt +1/+2/+3)
             sc1, sc2, sc3, sc4 = st.columns(4)
             with sc1:
                 st.html(f'''<div class="metric-card"><div class="metric-label">Bytter Logget</div><div class="metric-value">{tot_log} stk</div><div class="metric-sub">{fin_cnt} runder ferdigspilt</div></div>''')
             with sc2:
                 sign = "+" if tot_gain > 0 else ""
+                sign3 = "+" if tot_3gw_gain > 0 else ""
                 color_gain = "#00ff87" if tot_gain > 0 else ("#ef4444" if tot_gain < 0 else "#ffffff")
-                st.html(f'''<div class="metric-card"><div class="metric-label">Netto Poenggevinst</div><div class="metric-value" style="color: {color_gain} !important;">{sign}{tot_gain} pts</div><div class="metric-sub">Snitt: {sign}{avg_gain:.1f} pts per bytte</div></div>''')
+                st.html(f'''<div class="metric-card"><div class="metric-label">Netto Poenggevinst (1. GW)</div><div class="metric-value" style="color: {color_gain} !important;">{sign}{tot_gain} pts</div><div class="metric-sub">Snitt: {sign}{avg_gain:.1f}/bytte • 3-GW: {sign3}{tot_3gw_gain} pts</div></div>''')
             with sc3:
-                st.html(f'''<div class="metric-card"><div class="metric-label">Suksessrate</div><div class="metric-value" style="color: #facc15 !important;">{win_rate:.0f}%</div><div class="metric-sub">{wins} vinn • {draws} uavgjort • {losses} tap</div></div>''')
+                st.html(f'''<div class="metric-card"><div class="metric-label">Reell Treffrate (≥ +4 pts)</div><div class="metric-value" style="color: #facc15 !important;">{clear_win_rate:.0f}%</div><div class="metric-sub">{clear_wins} gode (≥4) • {marginal_wins} marg. (+1–3) • {draws} nøytral • {losses} tap</div></div>''')
             with sc4:
                 st.html(f'''<div class="metric-card"><div class="metric-label">Forventet vs. Faktisk</div><div class="metric-value">{sign}{avg_gain:.1f} pts</div><div class="metric-sub">Forventet xP-snitt: +{avg_exp:.1f} pts</div></div>''')
 
-            st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+            st.caption("📏 **Vurderingsskala (1. runde):** 🔥 Knallsuksess (≥ +8 pts) • ✅ Godt bytte (+4 til +7) • 🟡 Marginalt pluss (+1 til +3) • ⚖️ Nøytralt (0) • 🟠 Marginalt tap (-1 til -3) • ❌ Bomkjøp (≤ -4)")
 
             # Tabellvisning
             rows_tr = []
@@ -2227,15 +2339,19 @@ with tab2:
                 in_pts_str = f"{t['in_pts']} pts" if t['in_pts'] is not None else "⏳"
                 out_pts_str = f"{t['out_pts']} pts" if t['out_pts'] is not None else "⏳"
                 gain_str = f"{t['actual_gain']:+d} pts" if t['actual_gain'] is not None else "⏳ Venter"
+                g3 = t.get("gain_3gw")
+                g3_cnt = t.get("gws_eval_3gw", 0)
+                gain_3gw_str = f"{g3:+d} pts ({g3_cnt}GW)" if g3 is not None else "⏳"
                 rows_tr.append({
                     "Runde": f"GW {t['gw']}",
                     "Dato": t.get("date", "-"),
                     "UT (Solgt)": f"❌ {t['out_name']} ({t['out_team']}) [{out_pts_str}]",
                     "INN (Kjøpt)": f"✅ {t['in_name']} ({t['in_team']}) [{in_pts_str}]",
                     "Hit": f"-{t['hit_cost']}" if t['hit_cost'] > 0 else "0",
-                    "xP Forventet": f"+{t.get('exp_gain', 0.0):.1f}",
-                    "Faktisk Gevinst": gain_str,
-                    "Status": t["status"]
+                    "xP Forv.": f"+{t.get('exp_gain', 0.0):.1f}",
+                    "1. GW Gevinst": gain_str,
+                    "3-GW Sum": gain_3gw_str,
+                    "Vurdering": t["status"]
                 })
             df_track = pd.DataFrame(rows_tr)
             st.dataframe(df_track, width="stretch", hide_index=True)
@@ -2309,6 +2425,305 @@ with tab2:
                     )
                     st.success(f"Overgang logget for GW {man_gw}: {out_row['name']} ➔ {in_row['name']}!")
                     st.rerun()
+
+# =========================================================
+# FANE 2B: CHIP-STRATEGI, WILDCARD, FREE HIT, BENCH BOOST & TC
+# =========================================================
+with tab_chips:
+    st.markdown("### 💣 Chip-strategi, Wildcard & Free Hit-optimalisator")
+    st.caption("Automatisk oversikt over dine gjenværende chips, utløpsdatoer (1. halvdel / 1. januar), optimal GW-plan uten kollisjon, og full 15-manns PuLP MILP-bygger for Wildcard & Free Hit.")
+
+    # 1. Ditt Chip-arsenal (4 Status-kort)
+    c_cols = st.columns(4)
+    for idx_c, ck in enumerate(["wildcard", "freehit", "bboost", "3xc"]):
+        cinfo = chips_meta_map[ck]
+        is_avail = user_chip_avail.get(ck, cinfo["available"])
+        with c_cols[idx_c]:
+            if is_avail:
+                border_col = "#f59e0b" if cinfo["expiring_soon"] else "#00ff87"
+                status_txt = f"⏰ Utløper GW {cinfo['stop_event']} ({cinfo['stop_deadline_str']})" if cinfo["expiring_soon"] else f"Gyldig til GW {cinfo['stop_event']}"
+                val_txt = "TILGJENGELIG"
+                val_col = "#facc15" if cinfo["expiring_soon"] else "#00ff87"
+                sub_extra = f" • {cinfo['gws_remaining']} GW igjen" if cinfo["expiring_soon"] else ""
+            else:
+                border_col = "#475569"
+                used_txt = f"Brukt i GW {cinfo['used_event']}" if cinfo["used_event"] else "Markert som brukt"
+                ren_txt = f" (ny i GW {cinfo['renews_at_gw']})" if cinfo.get("renews_at_gw") else ""
+                status_txt = f"{used_txt}{ren_txt}"
+                val_txt = "BRUKT"
+                val_col = "#94a3b8"
+                sub_extra = ""
+            st.html(f"""
+            <div class="metric-card" style="border: 1.5px solid {border_col} !important;">
+                <div class="metric-label">{cinfo['icon']} {cinfo['label']}</div>
+                <div class="metric-value" style="font-size: 18px; color: {val_col} !important;">{val_txt}</div>
+                <div class="metric-sub" style="color: #cbd5e1 !important;">{status_txt}{sub_extra}</div>
+            </div>
+            """)
+
+    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+    # 2. Kjør Smart Chip-strategi over de neste 6 rundene
+    with st.spinner("Analyserer kommende runder, utløpsfrister, Wildcard, Free Hit og Bench Boost..."):
+        chip_proj = fpl_api.get_chip_horizon_projections(horizon=6)
+        chip_strat = pulp_solver.analyze_chip_strategy(
+            squad_players=base_squad,
+            bank=mgr_summary["bank"],
+            all_players_df=all_players_df,
+            chip_status=chip_status,
+            chip_projections=chip_proj,
+            active_available_overrides=user_chip_avail,
+            horizon=horizon
+        )
+
+    # Hovedanbefaling / Hastevarsel
+    if chip_strat["urgency"] == "critical":
+        st.error(chip_strat["headline"])
+    elif chip_strat["urgency"] == "high":
+        st.warning(chip_strat["headline"])
+    elif chip_strat["urgency"] == "medium":
+        st.info(chip_strat["headline"])
+    else:
+        st.success(chip_strat["headline"])
+
+    # Anbefalt Chip-tidsplan (uten GW-kollisjoner)
+    with st.container(border=True):
+        st.markdown("#### 🗓️ Anbefalt Chip-tidsplan (Maks 1 chip per runde)")
+        st.caption("Matematisk fordeling av dine ubrukte chips på beste runde før utløp — tar hensyn til synergi (f.eks. Wildcard før Bench Boost) og unngår kollisjoner.")
+
+        sched = chip_strat.get("recommended_schedule", [])
+        if sched:
+            sc_cols = st.columns(len(sched))
+            for i_s, item in enumerate(sched):
+                with sc_cols[i_s]:
+                    is_now = (item["gw"] == chip_strat["next_gw"])
+                    card_bdr = "#00ff87" if is_now else "#3b82f6"
+                    now_tag = "🔥 NESTE RUNDE" if is_now else f"Frist {item['deadline_short']}"
+                    st.html(f"""
+                    <div class="metric-card" style="border: 1.5px solid {card_bdr} !important; text-align: left; padding: 12px 14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                            <span style="font-size:12px; font-weight:800; color:#a5b4fc;">GW {item['gw']}</span>
+                            <span style="font-size:10px; font-weight:800; color:{'#00ff87' if is_now else '#94a3b8'};">{now_tag}</span>
+                        </div>
+                        <div style="font-size:18px; font-weight:900; color:#ffffff; margin-bottom:4px;">{item['icon']} {item['chip_label']}</div>
+                        <div style="font-size:11px; color:#cbd5e1; line-height:1.35;">{item['reason']}</div>
+                    </div>
+                    """)
+        else:
+            st.info("Du har ingen tilgjengelige chips igjen i dette vinduet. Alle chips fornyes ved starten av 2. halvdel (GW 20).")
+
+        st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+        # Runde-for-runde evalueringstabell
+        gw_table_rows = []
+        for r in chip_strat.get("gw_evals", []):
+            flags = []
+            if r["dgw_teams"]:
+                flags.append(f"DGW ({len(r['dgw_teams'])} lag)")
+            if r["blank_starters"] > 0:
+                flags.append(f"⚠️ {r['blank_starters']} BGW")
+            gw_table_rows.append({
+                "Runde": f"GW {r['gw']}",
+                "Frist": r["deadline_short"],
+                "Ditt Lag (Start 11 xP)": r["xi_xp"],
+                "Benk xP (BB-verdi)": f"{r['bench_xp']:.1f} ({r['bench_playing']}/4 spiller)",
+                "Kaptein (TC-verdi)": f"{r['captain_name']} ({r['captain_xp']:.1f} xP)",
+                "Snitt FDR": r["avg_fdr"],
+                "Merknad": " | ".join(flags) if flags else "Normal runde",
+                "Anbefalt Chip": r["recommended_chip"]
+            })
+        if gw_table_rows:
+            st.dataframe(pd.DataFrame(gw_table_rows), width="stretch", hide_index=True)
+
+    st.markdown("---")
+
+    # 3. Interaktive Chip-byggere i sub-faner
+    ch_tab_wc, ch_tab_fh, ch_tab_bb = st.tabs([
+        "🃏 Wildcard-bygger (Full 15-manns PuLP)",
+        "⚡ Free Hit-bygger (1-rundes drømmelag)",
+        "🪑 Bench Boost & 👑 Triple Captain-analyse"
+    ])
+
+    # --- SUB-FANE: WILDCARD ---
+    with ch_tab_wc:
+        st.markdown("#### 🃏 PuLP Wildcard-optimalisator (Bygg ny 15-mannstropp)")
+        col_wc_ctrl1, col_wc_ctrl2 = st.columns([1.2, 1.5])
+        with col_wc_ctrl1:
+            wc_horizon = st.slider("Wildcard-horisont (antall runder):", min_value=3, max_value=5, value=5, key="wc_hor_slider")
+        with col_wc_ctrl2:
+            st.write("")
+            wc_for_bb = st.checkbox(
+                "🪑 Optimaliser benken for Bench Boost runden etter (sterkere 15-mannstropp)",
+                value=bool(user_chip_avail.get("bboost", False)),
+                key="wc_opt_bb_chk"
+            )
+
+        with st.spinner("Løser PuLP MILP for komplett 15-manns Wildcard-tropp..."):
+            wc_res = pulp_solver.solve_wildcard_squad(
+                squad_players=base_squad,
+                bank=mgr_summary["bank"],
+                all_players_df=all_players_df,
+                horizon=wc_horizon,
+                optimize_for_bb=wc_for_bb
+            )
+
+        if wc_res.get("success"):
+            wc_k1, wc_k2, wc_k3, wc_k4 = st.columns(4)
+            with wc_k1:
+                st.html(f"""<div class="metric-card"><div class="metric-label">Nåværende Tropp ({wc_horizon}GW)</div><div class="metric-value">{wc_res['current_horizon_xp']:.1f} xP</div><div class="metric-sub">Neste GW: {wc_res['current_next_xp']:.1f} xP</div></div>""")
+            with wc_k2:
+                st.html(f"""<div class="metric-card"><div class="metric-label">Wildcard-tropp ({wc_horizon}GW)</div><div class="metric-value" style="color: #00ff87 !important;">{wc_res['new_horizon_xp']:.1f} xP</div><div class="metric-sub">Neste GW: {wc_res['new_next_xp']:.1f} xP</div></div>""")
+            with wc_k3:
+                g_sign = "+" if wc_res["horizon_gain"] >= 0 else ""
+                ng_sign = "+" if wc_res["next_gw_gain"] >= 0 else ""
+                st.html(f"""<div class="metric-card"><div class="metric-label">Forventet Gevinst ({wc_horizon}GW)</div><div class="metric-value" style="color: #facc15 !important;">{g_sign}{wc_res['horizon_gain']:.1f} xP</div><div class="metric-sub">Neste GW: {ng_sign}{wc_res['next_gw_gain']:.1f} xP</div></div>""")
+            with wc_k4:
+                st.html(f"""<div class="metric-card"><div class="metric-label">Endringer / Bank</div><div class="metric-value">{wc_res['num_changes']} bytter</div><div class="metric-sub">Rest i bank: £{wc_res['remaining_bank']:.1f}m • Benk: {wc_res['new_bench_xp']:.1f} xP</div></div>""")
+
+            st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+            col_wc_btn1, col_wc_btn2 = st.columns([2, 1])
+            with col_wc_btn1:
+                if st.button("🃏 Simuler denne Wildcard-troppen på banen (Mitt Lag)", type="primary", width="stretch", key="btn_load_wc_squad"):
+                    st.session_state["simulated_chip_squad"] = wc_res["new_squad"]
+                    st.session_state["simulated_chip_mode"] = "wildcard"
+                    st.session_state["simulated_chip_bank"] = wc_res["remaining_bank"]
+                    st.success("✅ Wildcard-troppen er lastet inn! Gå til fanen **📋 Mitt Lag & Neste Runde** for å se FUT-banen og startelleveren.")
+                    st.rerun()
+            with col_wc_btn2:
+                if st.session_state.get("simulated_chip_squad") and st.button("🗑️ Tilbake til ekte tropp", width="stretch", key="btn_rst_wc_squad"):
+                    for k_clr in ["simulated_chip_squad", "simulated_chip_mode", "simulated_chip_bank"]:
+                        if k_clr in st.session_state:
+                            del st.session_state[k_clr]
+                    st.rerun()
+
+            col_wc_out, col_wc_in, col_wc_keep = st.columns(3)
+            with col_wc_out:
+                st.markdown(f"##### 📤 Selges ({len(wc_res['players_out'])})")
+                for p in wc_res["players_out"]:
+                    st.error(f"❌ **{p['name']}** ({p.get('team_short', p.get('team', ''))}) • £{p['cost']:.1f}m • {p.get('ep_next', 0):.1f} xP")
+            with col_wc_in:
+                st.markdown(f"##### 📥 Kjøpes ({len(wc_res['players_in'])})")
+                for p in wc_res["players_in"]:
+                    st.success(f"✅ **{p['name']}** ({p.get('team_short', p.get('team', ''))}) • £{p['cost']:.1f}m • {p.get('ep_next', 0):.1f} xP")
+            with col_wc_keep:
+                st.markdown(f"##### 🔒 Beholdes ({len(wc_res['players_kept'])})")
+                for p in wc_res["players_kept"]:
+                    st.info(f"🔒 **{p['name']}** ({p.get('team_short', p.get('team', ''))}) • £{p['cost']:.1f}m • {p.get('ep_next', 0):.1f} xP")
+
+            # Komplett 15-manns tabell
+            st.markdown("##### 📋 Komplett Anbefalt Wildcard-tropp (Start 11 + Benk)")
+            wc_xi = wc_res["optimal_xi"]
+            wc_rows = []
+            for p in wc_xi["starters"]:
+                role_str = "👑 Kaptein (2x)" if p.get("is_captain") else ("🥈 Visekaptein" if p.get("is_vice_captain") else "🟢 Starter")
+                wc_rows.append({"Rolle": role_str, "Spiller": p["name"], "Klubb": p["team_short"], "Pos": p["position"], "Pris (£m)": p["cost"], "Neste Kamp": p["fixture"], "xP Neste": p["ep_next"], "xP 5GW": p.get("xp_5gw", p.get("xp_3gw", 0))})
+            for p in wc_xi["bench"]:
+                wc_rows.append({"Rolle": "🪑 Benk", "Spiller": p["name"], "Klubb": p["team_short"], "Pos": p["position"], "Pris (£m)": p["cost"], "Neste Kamp": p["fixture"], "xP Neste": p["ep_next"], "xP 5GW": p.get("xp_5gw", p.get("xp_3gw", 0))})
+            st.dataframe(pd.DataFrame(wc_rows), width="stretch", hide_index=True)
+        else:
+            st.error(wc_res.get("error", "Kunne ikke generere Wildcard-tropp."))
+
+    # --- SUB-FANE: FREE HIT ---
+    with ch_tab_fh:
+        st.markdown(f"#### ⚡ PuLP Free Hit-optimalisator (Kun GW {chip_strat['next_gw']})")
+        st.caption("Putter hele budsjettet inn i de 11 sterkeste spillerne for én enkelt runde med billigste mulige benkefyllere.")
+
+        with st.spinner("Løser PuLP MILP for 1-rundes Free Hit drømmelag..."):
+            fh_res = pulp_solver.solve_free_hit_squad(
+                squad_players=base_squad,
+                bank=mgr_summary["bank"],
+                all_players_df=all_players_df
+            )
+
+        if fh_res.get("success"):
+            fh_k1, fh_k2, fh_k3, fh_k4 = st.columns(4)
+            with fh_k1:
+                st.html(f"""<div class="metric-card"><div class="metric-label">Ditt Lag (GW {chip_strat['next_gw']})</div><div class="metric-value">{fh_res['current_next_xp']:.1f} xP</div><div class="metric-sub">Uten Free Hit</div></div>""")
+            with fh_k2:
+                st.html(f"""<div class="metric-card"><div class="metric-label">Free Hit-lag (GW {chip_strat['next_gw']})</div><div class="metric-value" style="color: #00ff87 !important;">{fh_res['new_next_xp']:.1f} xP</div><div class="metric-sub">Formasjon: {fh_res['optimal_xi']['formation']}</div></div>""")
+            with fh_k3:
+                fg_sign = "+" if fh_res["next_gw_gain"] >= 0 else ""
+                st.html(f"""<div class="metric-card"><div class="metric-label">Free Hit Gevinst</div><div class="metric-value" style="color: #facc15 !important;">{fg_sign}{fh_res['next_gw_gain']:.1f} xP</div><div class="metric-sub">Ekstra poeng i GW {chip_strat['next_gw']}</div></div>""")
+            with fh_k4:
+                cap_fh = fh_res["optimal_xi"]["captain"]
+                st.html(f"""<div class="metric-card"><div class="metric-label">Free Hit Kaptein</div><div class="metric-value" style="font-size: 18px;">{cap_fh['name'] if cap_fh else '-'}</div><div class="metric-sub">{cap_fh['ep_next']:.1f} xP (2x) • Rest: £{fh_res['remaining_bank']:.1f}m</div></div>""")
+
+            st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+            if st.button("⚡ Simuler Free Hit-laget på banen (Mitt Lag)", type="primary", width="stretch", key="btn_load_fh_squad"):
+                st.session_state["simulated_chip_squad"] = fh_res["new_squad"]
+                st.session_state["simulated_chip_mode"] = "freehit"
+                st.session_state["simulated_chip_bank"] = fh_res["remaining_bank"]
+                st.success("✅ Free Hit-laget er lastet inn! Gå til fanen **📋 Mitt Lag & Neste Runde** for å se FUT-banen.")
+                st.rerun()
+
+            fh_xi = fh_res["optimal_xi"]
+            fh_rows = []
+            for p in fh_xi["starters"]:
+                role_str = "👑 Kaptein (2x)" if p.get("is_captain") else ("🥈 Visekaptein" if p.get("is_vice_captain") else "🟢 Starter")
+                fh_rows.append({"Rolle": role_str, "Spiller": p["name"], "Klubb": p["team_short"], "Pos": p["position"], "Pris (£m)": p["cost"], "Neste Kamp": p["fixture"], "xP Neste": p["ep_next"]})
+            for p in fh_xi["bench"]:
+                fh_rows.append({"Rolle": "🪑 Benk (Budsjett)", "Spiller": p["name"], "Klubb": p["team_short"], "Pos": p["position"], "Pris (£m)": p["cost"], "Neste Kamp": p["fixture"], "xP Neste": p["ep_next"]})
+            st.dataframe(pd.DataFrame(fh_rows), width="stretch", hide_index=True)
+        else:
+            st.error(fh_res.get("error", "Kunne ikke generere Free Hit-lag."))
+
+    # --- SUB-FANE: BENCH BOOST & TRIPLE CAPTAIN ---
+    with ch_tab_bb:
+        col_bb_box, col_tc_box = st.columns(2)
+
+        with col_bb_box:
+            with st.container(border=True):
+                st.markdown("#### 🪑 Bench Boost-analyse")
+                if not user_chip_avail.get("bboost"):
+                    bb_info = chips_meta_map["bboost"]
+                    st.info(f"Bench Boost er allerede brukt (GW {bb_info.get('used_event') or '-'}). Neste Bench Boost åpner i **GW {bb_info.get('renews_at_gw') or 20}**.")
+                else:
+                    bb_best = chip_strat["best_gw_per_chip"].get("bboost")
+                    if bb_best:
+                        st.success(f"🎯 **Beste runde for Bench Boost:** **GW {bb_best['best_gw']}** — {bb_best['reason']}")
+
+                    cur_opt_bb = pulp_solver.solve_optimal_starting_xi(base_squad)
+                    st.markdown(f"**Din nåværende benk i GW {chip_strat['next_gw']} (Sum: {cur_opt_bb.get('bench_xp', 0):.1f} xP):**")
+                    bb_bench_rows = []
+                    for bp in cur_opt_bb["bench"]:
+                        bb_bench_rows.append({
+                            "Spiller": bp["name"],
+                            "Klubb": bp.get("team_short", bp.get("team", "")),
+                            "Pos": bp["position"],
+                            "Kamp": bp.get("fixture", "-"),
+                            "xP": bp.get("ep_next", 0.0),
+                            "Status": fpl_api.format_player_status(bp.get("status"), bp.get("chance_of_playing"))
+                        })
+                    st.dataframe(pd.DataFrame(bb_bench_rows), width="stretch", hide_index=True)
+                    st.caption("💡 Tommelfingerregel for Bench Boost: Sikt på **≥ 12–15 xP** på benken med **4 av 4 spillende** (eller kombiner med Wildcard runden før!).")
+
+        with col_tc_box:
+            with st.container(border=True):
+                st.markdown("#### 👑 Triple Captain-analyse")
+                if not user_chip_avail.get("3xc"):
+                    tc_info = chips_meta_map["3xc"]
+                    st.info(f"Triple Captain for 1. halvdel er allerede **brukt i GW {tc_info.get('used_event') or '-'}**. Du får en ny Triple Captain i **GW {tc_info.get('renews_at_gw') or 20}**!")
+                else:
+                    tc_best = chip_strat["best_gw_per_chip"].get("3xc")
+                    if tc_best:
+                        st.success(f"🎯 **Beste runde for Triple Captain:** **GW {tc_best['best_gw']}** — {tc_best['reason']}")
+
+                st.markdown("**Topp kapteinsrunder for troppen din (kommende 6 GW):**")
+                tc_rows = []
+                for r in chip_strat.get("gw_evals", []):
+                    tc_rows.append({
+                        "Runde": f"GW {r['gw']}",
+                        "Frist": r["deadline_short"],
+                        "Beste Kaptein": r["captain_name"],
+                        "Base xP (TC-gevinst)": f"+{r['captain_xp']:.1f} xP",
+                        "3× Total xP": f"{r['captain_xp'] * 3:.1f} xP",
+                        "DGW?": "🔥 JA" if r["captain_dgw"] else "Nei"
+                    })
+                if tc_rows:
+                    st.dataframe(pd.DataFrame(tc_rows), width="stretch", hide_index=True)
+
 
 # =========================================================
 # FANE 3: KOMPLETT SPILLERDATABASE

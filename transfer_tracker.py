@@ -268,48 +268,103 @@ def evaluate_transfer_record(rec: Dict[str, Any], static_data: Optional[Dict[str
     in_pts = sum(m.get("total_points", 0) for m in in_matches) if in_matches else (0 if is_finished else None)
     out_pts = sum(m.get("total_points", 0) for m in out_matches) if out_matches else (0 if is_finished else None)
 
+    # 3-runders akkumulert oppfølging (GW, GW+1, GW+2) for alle ferdigspilte runder i vinduet
+    window_gws = [g for g in range(gw, min(39, gw + 3))]
+    finished_window_gws = [
+        g for g in window_gws
+        if any(e.get("id") == g and (e.get("finished") or e.get("finished_provisional")) for e in events)
+    ]
+    if finished_window_gws:
+        in_3gw = sum(m.get("total_points", 0) for m in in_sum.get("history", []) if m.get("round") in finished_window_gws)
+        out_3gw = sum(m.get("total_points", 0) for m in out_sum.get("history", []) if m.get("round") in finished_window_gws)
+        gain_3gw = in_3gw - out_3gw - rec.get("hit_cost", 0)
+        gws_eval_3gw = len(finished_window_gws)
+    else:
+        gain_3gw = None
+        gws_eval_3gw = 0
+
     hit = rec.get("hit_cost", 0)
     res = dict(rec)
     res["in_pts"] = in_pts
     res["out_pts"] = out_pts
+    res["gain_3gw"] = gain_3gw
+    res["gws_eval_3gw"] = gws_eval_3gw
 
     if in_pts is not None and out_pts is not None:
         actual_gain = in_pts - out_pts - hit
         res["actual_gain"] = actual_gain
         res["played"] = True
-        if actual_gain > 0:
-            res["status"] = f"✅ Suksess (+{actual_gain} pts)"
+        if actual_gain >= 8:
+            res["tier"] = "big_win"
+            res["status"] = f"🔥 Knallsuksess (+{actual_gain} pts)"
+        elif actual_gain >= 4:
+            res["tier"] = "good_win"
+            res["status"] = f"✅ Godt bytte (+{actual_gain} pts)"
+        elif actual_gain >= 1:
+            res["tier"] = "marginal_win"
+            res["status"] = f"🟡 Marginalt pluss (+{actual_gain} pts)"
         elif actual_gain == 0:
-            res["status"] = "⚖️ Uavgjort (0 pts)"
+            res["tier"] = "draw"
+            res["status"] = "⚖️ Nøytralt (0 pts)"
+        elif actual_gain >= -3:
+            res["tier"] = "marginal_loss"
+            res["status"] = f"🟠 Marginalt tap ({actual_gain} pts)"
         else:
-            res["status"] = f"❌ Tap ({actual_gain} pts)"
+            res["tier"] = "big_loss"
+            res["status"] = f"❌ Bomkjøp ({actual_gain} pts)"
     else:
         res["actual_gain"] = None
         res["played"] = False
+        res["tier"] = "pending"
         res["status"] = f"⏳ Venter på GW {gw}"
 
     return res
 
 def get_tracker_scorecard(evaluated_records: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Beregner nøkkeltall og suksessrate for alle evaluerte overganger."""
+    """
+    Beregner realistiske nøkkeltall for evaluerte overganger:
+    - Tydelig suksess: >= +4 pts (skiller reelle gevinster fra marginale +1/+2/+3 pts)
+    - Marginalt pluss: +1 til +3 pts
+    - Nøytralt: 0 pts
+    - Tap: < 0 pts
+    """
     finished = [t for t in evaluated_records if t.get("played")]
     total_net_gain = sum(t["actual_gain"] for t in finished) if finished else 0
-    wins = sum(1 for t in finished if t["actual_gain"] > 0)
+    big_wins = sum(1 for t in finished if t["actual_gain"] >= 8)
+    good_wins = sum(1 for t in finished if 4 <= t["actual_gain"] <= 7)
+    clear_wins = big_wins + good_wins
+    marginal_wins = sum(1 for t in finished if 1 <= t["actual_gain"] <= 3)
+    wins = clear_wins + marginal_wins
     draws = sum(1 for t in finished if t["actual_gain"] == 0)
-    losses = sum(1 for t in finished if t["actual_gain"] < 0)
-    win_rate = (wins / len(finished) * 100) if finished else 0.0
+    marginal_losses = sum(1 for t in finished if -3 <= t["actual_gain"] <= -1)
+    big_losses = sum(1 for t in finished if t["actual_gain"] <= -4)
+    losses = marginal_losses + big_losses
+
+    clear_win_rate = (clear_wins / len(finished) * 100) if finished else 0.0
+    positive_rate = (wins / len(finished) * 100) if finished else 0.0
     avg_gain = (total_net_gain / len(finished)) if finished else 0.0
     avg_exp = (sum(t.get("exp_gain", 0.0) for t in finished) / len(finished)) if finished else 0.0
+
+    finished_3gw = [t for t in finished if t.get("gain_3gw") is not None]
+    total_3gw_gain = sum(t["gain_3gw"] for t in finished_3gw) if finished_3gw else 0
 
     return {
         "total_logged": len(evaluated_records),
         "finished_count": len(finished),
         "total_net_gain": total_net_gain,
+        "total_3gw_gain": total_3gw_gain,
         "avg_gain": avg_gain,
+        "big_wins": big_wins,
+        "good_wins": good_wins,
+        "clear_wins": clear_wins,
+        "marginal_wins": marginal_wins,
         "wins": wins,
         "draws": draws,
+        "marginal_losses": marginal_losses,
+        "big_losses": big_losses,
         "losses": losses,
-        "win_rate": win_rate,
+        "clear_win_rate": clear_win_rate,
+        "win_rate": positive_rate,
         "avg_exp": avg_exp,
         "finished": finished
     }
