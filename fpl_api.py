@@ -773,6 +773,52 @@ def get_league_rival_analysis(league_id: int, manager_id: int = 117526, max_riva
 # ---------------------------------------------------------
 # Dynamic xP Projection Engine (Generates solver projection CSV)
 # ---------------------------------------------------------
+def _estimate_player_xp_and_mins(e: dict, current_gw: int) -> tuple[float, float]:
+    """
+    Beregner realistisk (base_xp, expected_mins) basert på nåværende runde (current_gw).
+    Hindrer at benkeslitere med 0 i form og gamle august-poeng (f.eks. Mosquera med 168 min
+    og ppg 6.0) blir blåst opp til 6.0 xP og 85 min.
+    """
+    form = float(e.get("form") or 0.0)
+    ppg = float(e.get("points_per_game") or 0.0)
+    ep_next = float(e.get("ep_next") or 0.0)
+    total_mins = int(e.get("minutes") or 0)
+    chance = e.get("chance_of_playing_next_round")
+    status = e.get("status", "a")
+
+    max_possible_mins = max(90, int(current_gw) * 90)
+    mins_share = total_mins / max_possible_mins
+
+    # Hvis spilleren har 0 i både form og FPL ep_next, har de ikke spilt/produsert i det siste
+    if ep_next <= 0.0 and form <= 0.0:
+        base_xp = 0.0
+    else:
+        base_xp = max(0.0, (ep_next * 0.5) + (form * 0.3) + (ppg * 0.2))
+
+    # Forventede minutter skalert mot hvor langt ut i sesongen vi er
+    if status != "a" and chance is not None and int(chance) == 0:
+        default_mins = 0
+    elif ep_next <= 0.0 and form <= 0.0:
+        default_mins = 0 if mins_share < 0.45 else 15
+    elif chance is not None and int(chance) <= 25:
+        default_mins = 20
+    elif chance is not None and int(chance) <= 50:
+        default_mins = 40
+    elif chance is not None and int(chance) <= 75:
+        default_mins = 60
+    else:
+        if mins_share >= 0.55:
+            default_mins = 85
+        elif mins_share >= 0.35:
+            default_mins = 65
+        elif mins_share >= 0.18:
+            default_mins = 40
+        else:
+            default_mins = 15
+
+    return base_xp, float(default_mins)
+
+
 def generate_dynamic_projections_csv(horizon: int = 5, output_filename: str = "fplreview.csv") -> Path:
     """
     Generates a full projection dataset compatible with Sertalp's solver:
@@ -806,29 +852,8 @@ def generate_dynamic_projections_csv(horizon: int = 5, output_filename: str = "f
         team_short = teams_map.get(team_id, "")
         value = round(e["now_cost"] / 10.0, 1)
 
-        # Baseline expected points
-        form = float(e.get("form") or 0.0)
-        ppg = float(e.get("points_per_game") or 0.0)
-        ep_next = float(e.get("ep_next") or 0.0)
-        
-        # Blended baseline
-        base_xp = max(0.5, (ep_next * 0.5) + (form * 0.3) + (ppg * 0.2)) if (ep_next > 0 or form > 0) else max(0.5, ppg)
-        
-        # Minutes factor based on fitness / status
-        chance = e.get("chance_of_playing_next_round")
-        status = e.get("status", "a")
-        total_mins = int(e.get("minutes", 0))
-
-        if status != "a" and chance is not None and int(chance) == 0:
-            default_mins = 0
-        elif chance is not None and int(chance) <= 25:
-            default_mins = 20
-        elif chance is not None and int(chance) <= 50:
-            default_mins = 40
-        elif chance is not None and int(chance) <= 75:
-            default_mins = 60
-        else:
-            default_mins = 85 if total_mins > 150 else (45 if total_mins > 45 else 15)
+        # Baseline expected points & minutes (scaled to current_gw)
+        base_xp, default_mins = _estimate_player_xp_and_mins(e, current_gw)
 
         row = {
             "ID": elem_id,
@@ -930,20 +955,8 @@ def get_all_players_database(horizon: int = 5) -> pd.DataFrame:
         status = e.get("status", "a")
         chance = e.get("chance_of_playing_next_round")
 
-        # Baseline expected points
-        base_xp = max(0.5, (ep_next * 0.5) + (form * 0.3) + (ppg * 0.2)) if (ep_next > 0 or form > 0) else max(0.5, ppg)
-        
-        # Spilletidsfaktor
-        if status != "a" and chance is not None and int(chance) == 0:
-            default_mins = 0
-        elif chance is not None and int(chance) <= 25:
-            default_mins = 20
-        elif chance is not None and int(chance) <= 50:
-            default_mins = 40
-        elif chance is not None and int(chance) <= 75:
-            default_mins = 60
-        else:
-            default_mins = 85 if mins > 150 else (45 if mins > 45 else 15)
+        # Baseline expected points & spilletidsfaktor (skalert mot current_gw)
+        base_xp, default_mins = _estimate_player_xp_and_mins(e, current_gw)
 
         # Neste kamp detaljer
         next_matches = team_fixtures[team_id].get(next_gw, [])
@@ -1506,18 +1519,8 @@ def get_chip_horizon_projections(horizon: int = 6) -> dict:
         status = e.get("status", "a")
         chance = e.get("chance_of_playing_next_round")
 
-        base_xp = max(0.5, (ep_next * 0.5) + (form * 0.3) + (ppg * 0.2)) if (ep_next > 0 or form > 0) else max(0.5, ppg)
-
-        if status != "a" and chance is not None and int(chance) == 0:
-            default_mins = 0
-        elif chance is not None and int(chance) <= 25:
-            default_mins = 20
-        elif chance is not None and int(chance) <= 50:
-            default_mins = 40
-        elif chance is not None and int(chance) <= 75:
-            default_mins = 60
-        else:
-            default_mins = 85 if mins > 150 else (45 if mins > 45 else 15)
+        base_xp, default_mins = _estimate_player_xp_and_mins(e, current_gw)
+        is_doubtful = chance is not None and 25 <= int(chance) <= 75
 
         xp_map = {}
         fix_map = {}
@@ -1539,8 +1542,8 @@ def get_chip_horizon_projections(horizon: int = 6) -> dict:
                     diff = m["diff"]
                     diff_factor = 1.0 - (diff - 3) * 0.15
                     venue_factor = 1.08 if m["is_home"] else 0.92
-                    # For fremtidige runder antar vi litt høyere friskmelding for mindre tvilsomme spillere
-                    eff_mins = default_mins if gw == next_gw else (default_mins if default_mins in (0, 85) else min(85, default_mins + 20))
+                    # For fremtidige runder antar vi litt høyere friskmelding kun for tvilsomme spillere
+                    eff_mins = default_mins if (gw == next_gw or not is_doubtful) else min(85, default_mins + 20)
                     match_xp = base_xp * diff_factor * venue_factor * (eff_mins / 90.0)
                     gw_pts += max(0.0, match_xp)
                 xp_map[gw] = round(gw_pts, 2)

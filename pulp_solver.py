@@ -433,13 +433,19 @@ def _solve_full_squad_milp(
     squad_ids = set(p.get("element_id") or p.get("id") for p in squad_players)
     selling_budget = round(sum(float(p.get("cost", 5.0)) for p in squad_players) + float(bank), 1)
 
-    # Kandidatpool: Topp xP-spillere + rimelige spillende benkefyllere per posisjon + nåværende tropp
+    # Kandidatpool: Kun aktive spillere med reell spilletid + rimelige benkefyllere + nåværende tropp
+    max_mins_seen = float(all_players_df["minutes"].max()) if "minutes" in all_players_df.columns and not all_players_df.empty else 0.0
+    min_active_mins = max(90.0, max_mins_seen * 0.25)
+
     pool_parts = []
     for pos in ["GKP", "DEF", "MID", "FWD"]:
         pos_df = all_players_df[(all_players_df["position"] == pos) & (all_players_df["status"] == "a")]
-        top_xp = pos_df.sort_values(by=xp_col, ascending=False).head(25)
-        # Inkluder billige spillere for budsjettfleksibilitet (enablers)
-        cheap_playing = pos_df[pos_df["minutes"] >= 90].sort_values(by=["cost", xp_col], ascending=[True, False]).head(10)
+        active_pos_df = pos_df[(pos_df["minutes"] >= min_active_mins) & (pos_df["form"] > 0)] if "minutes" in pos_df.columns else pos_df
+        if len(active_pos_df) < 10:
+            active_pos_df = pos_df
+        top_xp = active_pos_df.sort_values(by=xp_col, ascending=False).head(25)
+        # Inkluder billige spillende enablers for budsjettfleksibilitet
+        cheap_playing = active_pos_df.sort_values(by=["cost", xp_col], ascending=[True, False]).head(10)
         cheapest_any = pos_df.sort_values(by=["cost", xp_col], ascending=[True, False]).head(6)
         pool_parts.extend([top_xp, cheap_playing, cheapest_any])
 
@@ -496,14 +502,24 @@ def _solve_full_squad_milp(
     if len(chosen_indices) != 15:
         return {"success": False, "error": f"Kunne ikke finne gyldig 15-manns {mode_name}-tropp innen budsjettet (£{selling_budget:.1f}m)."}
 
+    # Normaliser ep_next på nåværende tropp fra all_players_df for epler-mot-epler-sammenligning
+    ep_next_map = {int(row["id"]): float(row.get("ep_next", 0.0)) for _, row in all_players_df.iterrows()}
+    cur_squad_norm = []
+    for p in squad_players:
+        p_copy = dict(p)
+        pid = int(p_copy.get("element_id") or p_copy.get("id"))
+        if pid in ep_next_map:
+            p_copy["ep_next"] = ep_next_map[pid]
+        cur_squad_norm.append(p_copy)
+
     chosen_players = pool_df.iloc[chosen_indices].to_dict(orient="records")
     new_squad = _format_squad_records(chosen_players)
     new_opt = solve_optimal_starting_xi(new_squad)
-    cur_opt = solve_optimal_starting_xi(squad_players)
+    cur_opt = solve_optimal_starting_xi(cur_squad_norm)
 
     chosen_ids = set(p["id"] for p in chosen_players)
-    players_kept = [p for p in squad_players if (p.get("element_id") or p.get("id")) in chosen_ids]
-    players_out = [p for p in squad_players if (p.get("element_id") or p.get("id")) not in chosen_ids]
+    players_kept = [p for p in cur_squad_norm if (p.get("element_id") or p.get("id")) in chosen_ids]
+    players_out = [p for p in cur_squad_norm if (p.get("element_id") or p.get("id")) not in chosen_ids]
     players_in = [p for p in new_squad if p["id"] not in squad_ids]
 
     xp_map = {int(row["id"]): float(row.get(xp_col, row.get("ep_next", 0.0))) for _, row in all_players_df.iterrows()}
