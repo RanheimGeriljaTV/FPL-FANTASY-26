@@ -180,14 +180,40 @@ def get_deadline_info() -> dict:
         "deadline_iso": next_event["deadline_time"],
     }
 
+def _resolve_permanent_picks(manager_id: int, current_gw: int) -> tuple[dict, int, str]:
+    """
+    Henter picks for managerens faste (permanente) tropp.
+    Dersom Free Hit ble spilt i current_gw, tilbakestilles laget i FPL automatisk
+    til troppen fra runden før Free Hit (current_gw - 1) inför neste runde.
+    Returnerer (permanent_picks_resp, permanent_gw, current_gw_active_chip).
+    """
+    picks_cur = get_manager_picks(manager_id, current_gw)
+    active_chip_cur = (picks_cur.get("active_chip") or "").lower()
+    perm_gw = current_gw
+    perm_picks = picks_cur
+
+    if active_chip_cur == "freehit" and current_gw > 1:
+        check_gw = current_gw - 1
+        while check_gw >= 1:
+            prev_resp = get_manager_picks(manager_id, check_gw)
+            prev_chip = (prev_resp.get("active_chip") or "").lower()
+            if prev_resp.get("picks") and prev_chip != "freehit":
+                perm_picks = prev_resp
+                perm_gw = check_gw
+                break
+            check_gw -= 1
+
+    return perm_picks, perm_gw, active_chip_cur
+
+
 def get_manager_summary(manager_id: int = 117526) -> dict:
     entry = get_manager_entry(manager_id)
     history = get_manager_history(manager_id)
     static = get_bootstrap_static()
     current_gw, next_gw = get_current_and_next_gw(static)
-    picks_data = get_manager_picks(manager_id, current_gw)
+    perm_picks_data, perm_gw, active_chip_cur = _resolve_permanent_picks(manager_id, current_gw)
 
-    entry_hist = picks_data.get("entry_history", {})
+    entry_hist = perm_picks_data.get("entry_history", {})
     bank = entry_hist.get("bank", 0) / 10.0
     team_value = entry_hist.get("value", 0) / 10.0
     total_points = entry.get("summary_overall_points", 0)
@@ -214,12 +240,15 @@ def get_manager_summary(manager_id: int = 117526) -> dict:
         "team_value": team_value,
         "current_gw": current_gw,
         "next_gw": next_gw,
+        "active_chip_current_gw": active_chip_cur or None,
+        "permanent_squad_gw": perm_gw,
+        "is_freehit_reverted": (active_chip_cur == "freehit" and perm_gw != current_gw),
         "classic_leagues": custom_leagues,
         "all_classic_leagues": classic_leagues,
         "chips": chips,
     }
 
-def get_detailed_squad(manager_id: int = 117526, event: int = None) -> list[dict]:
+def get_detailed_squad(manager_id: int = 117526, event: int = None, revert_freehit: bool = None) -> list[dict]:
     static = get_bootstrap_static()
     fixtures = get_fixtures_data()
     elements = {e["id"]: e for e in static["elements"]}
@@ -227,8 +256,14 @@ def get_detailed_squad(manager_id: int = 117526, event: int = None) -> list[dict
     pos_map = {1: "GKP", 2: "DEF", 3: "MID", 4: "FWD"}
     
     current_gw, next_gw = get_current_and_next_gw(static)
-    target_event = event or current_gw
-    picks_resp = get_manager_picks(manager_id, target_event)
+    if revert_freehit is None:
+        revert_freehit = (event is None)
+
+    if revert_freehit and event is None:
+        picks_resp, _, _ = _resolve_permanent_picks(manager_id, current_gw)
+    else:
+        target_event = event or current_gw
+        picks_resp = get_manager_picks(manager_id, target_event)
     picks = picks_resp.get("picks", [])
 
     # Lookup upcoming fixtures for next_gw

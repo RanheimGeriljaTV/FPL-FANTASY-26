@@ -1123,6 +1123,15 @@ with col4:
     bank_sub = f"Opprinnelig: £{mgr_summary['bank']:.1f}m" if st.session_state.manual_transfers else "ITB (Tilgjengelig kapital)"
     st.html(f"""<div class="metric-card"><div class="metric-label">Penger i Banken</div><div class="metric-value" style="color: #00ff87 !important;">£{current_bank:.1f}m</div><div class="metric-sub">{bank_sub}</div></div>""")
 
+# Free Hit Reversion Notice
+if mgr_summary.get("is_freehit_reverted"):
+    st.info(
+        f"🔄 **Free Hit registrert i GW {mgr_summary['current_gw']}:** "
+        f"Ettersom laget automatisk tilbakestilles etter Free Hit, bruker alle anbefalinger "
+        f"(**Mitt Lag**, **Overganger**, **Wildcard** og **Bench Boost**) din faste tropp fra **GW {mgr_summary['permanent_squad_gw']}**. "
+        f"**Live Gameweek Tracker** viser fortsatt Free Hit-laget som spilte i GW {mgr_summary['current_gw']}."
+    )
+
 # Urgent Chip Expiration Alert Banner
 exp_avail_user = [
     chips_meta_map[k] for k in ["wildcard", "freehit", "bboost", "3xc"]

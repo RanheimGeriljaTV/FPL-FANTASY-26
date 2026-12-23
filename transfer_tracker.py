@@ -212,13 +212,15 @@ def get_player_transfer_history(player_id: int, manager_id: Optional[int] = None
     bought_gws = set()
     sold_gws = set()
 
-    # 1. Offisielle overganger fra API
+    # 1. Offisielle overganger fra API (ignorer midlertidige Free Hit-bytter)
     if manager_id and manager_id > 0:
         try:
+            hist = fpl_api.get_manager_history(manager_id) or {}
+            fh_gws = {int(c["event"]) for c in hist.get("chips", []) if (c.get("name") or "").lower() == "freehit" and c.get("event")}
             api_txs = fpl_api.get_manager_transfers(manager_id) or []
             for tx in api_txs:
                 gw = tx.get("event")
-                if gw:
+                if gw and int(gw) not in fh_gws:
                     if tx.get("element_in") == player_id:
                         bought_gws.add(int(gw))
                     if tx.get("element_out") == player_id:
